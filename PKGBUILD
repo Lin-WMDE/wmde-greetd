@@ -6,7 +6,10 @@
 # https://git.sr.ht/~kennylevinsen/greetd, mirrored by `master` and merged into `wmde`.
 #
 # Stands in for Arch's greetd: same binary, same unit, same PAM service, same system
-# user. agreety and fakegreet are not shipped - the stack's greeter is wmde-greeter.
+# user, same default config.toml. agreety and fakegreet are not shipped - the stack's
+# greeter is wmde-greeter, run by wmde-greeter.service with its own config. Like Arch's
+# greetd, the default config.toml names agreety, which Arch ships as greetd-agreety:
+# greetd.service with that config needs it installed.
 pkgname=wmde-greetd
 pkgver=0.1.0
 pkgrel=1
@@ -15,6 +18,7 @@ arch=('x86_64')
 url="https://wmde.fun"
 license=('GPL-3.0-only')
 depends=('glibc' 'gcc-libs' 'pam' 'systemd')
+optdepends=('greetd-agreety: the greeter named in the default /etc/greetd/config.toml')
 makedepends=('rust' 'cargo' 'git')
 provides=('greetd')
 conflicts=('greetd')
