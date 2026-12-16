@@ -227,7 +227,16 @@ impl Session {
     /// Start the session.
     ///
     pub async fn start(&mut self) -> Result<SessionChild, Error> {
-        let msg = ParentToSessionChild::Start;
+        self.start_with_tty(None).await
+    }
+
+    /// WMDE: start the session on `tty` instead of the terminal it was initiated with.
+    pub async fn start_on_tty(&mut self, tty: TerminalMode) -> Result<SessionChild, Error> {
+        self.start_with_tty(Some(tty)).await
+    }
+
+    async fn start_with_tty(&mut self, tty: Option<TerminalMode>) -> Result<SessionChild, Error> {
+        let msg = ParentToSessionChild::Start { tty };
         msg.send(&mut self.sock).await?;
 
         let sub_task = loop {

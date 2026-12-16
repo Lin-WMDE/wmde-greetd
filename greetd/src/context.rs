@@ -37,8 +37,8 @@ struct SessionChildSet {
 struct SessionSet {
     session: Session,
     time: Instant,
-    /// WMDE: the VT this session was set up on, when it is not the greeter's.
-    own_vt: Option<(String, usize)>,
+    /// WMDE: the session starts on a VT of its own, picked in `start`.
+    own_vt: bool,
 }
 
 /// WMDE: a user session started on a VT of its own while the greeter, still
@@ -110,6 +110,16 @@ impl Context {
         }
     }
 
+    /// WMDE: user sessions start on a VT of their own and take the screen over
+    /// from the greeter. Needs both `session_vt = next` and a VT to hand over
+    /// from.
+    fn hands_over(&self) -> bool {
+        matches!(
+            (self.session_vt, &self.term_mode),
+            (SessionVt::Next, TerminalMode::Terminal { .. })
+        )
+    }
+
     /// Directly start an unauthenticated session, bypassing the normal
     /// scheduling. This function does not take the inner lock, and can thus
     /// be used while it is held.
@@ -151,9 +161,10 @@ impl Context {
     async fn start_greeter(&self) -> Result<SessionChild, Error> {
         // WMDE: tell the greeter that greetd ends it after a handover, so it
         // keeps running once its session has started instead of exiting.
-        let env = match self.session_vt {
-            SessionVt::Next => vec!["GREETD_HANDOVER=1".to_string()],
-            SessionVt::Same => vec![],
+        let env = if self.hands_over() {
+            vec!["GREETD_HANDOVER=1".to_string()]
+        } else {
+            vec![]
         };
         self.start_unauthenticated_session(
             SessionClass::Greeter,
@@ -233,32 +244,16 @@ impl Context {
             if inner.scheduled.is_some() {
                 return Err("a session is already scheduled".into());
             }
-        }
-
-        // WMDE: with `session_vt = next` the session gets a free VT of its own,
-        // and the worker leaves the screen where it is (`switch: false`).
-        let own_vt = match (self.session_vt, &self.term_mode) {
-            (SessionVt::Next, TerminalMode::Terminal { .. }) => {
-                let vt = Terminal::open("/dev/tty0")
-                    .and_then(|term| term.vt_get_next())
-                    .map_err(|e| format!("unable to get a VT for the session: {e}"))?;
-                Some((format!("/dev/tty{vt}"), vt))
+            // WMDE: one session at a time takes the screen over.
+            if inner.handover.is_some() {
+                return Err("a session is already taking the screen over".into());
             }
-            _ => None,
-        };
-        let term_mode = match &own_vt {
-            Some((path, vt)) => TerminalMode::Terminal {
-                path: path.clone(),
-                vt: *vt,
-                switch: false,
-            },
-            None => self.term_mode.clone(),
-        };
+        }
 
         let mut session_set = SessionSet {
             session: Session::new_external()?,
             time: Instant::now(),
-            own_vt,
+            own_vt: self.hands_over(),
         };
         session_set
             .session
@@ -267,7 +262,7 @@ impl Context {
                 SessionClass::User,
                 &username,
                 true,
-                &term_mode,
+                &self.term_mode,
                 self.source_profile,
                 &self.listener_path,
             )
@@ -343,10 +338,26 @@ impl Context {
                     s.session.send_args(cmd, env).await?;
 
                     // WMDE: a session on a VT of its own starts right away, next to
-                    // the greeter. `complete_handover` takes it from there.
-                    if let Some((path, vt)) = s.own_vt.clone() {
-                        let child = s.session.start().await?;
+                    // the greeter. `complete_handover` takes it from there. The VT is
+                    // picked here, not at `create_session`: a VT that was free when the
+                    // greeter came up may have a getty on it by now. The worker leaves
+                    // the screen where it is (`switch: false`). The lock is held across
+                    // the start so that `check_children` finds the session in
+                    // `handover` even if it dies at once.
+                    if s.own_vt {
+                        let vt = Terminal::open("/dev/tty0")
+                            .and_then(|term| term.vt_get_next())
+                            .map_err(|e| format!("unable to get a VT for the session: {e}"))?;
+                        let path = format!("/dev/tty{vt}");
                         let mut inner = self.inner.write().await;
+                        let child = s
+                            .session
+                            .start_on_tty(TerminalMode::Terminal {
+                                path: path.clone(),
+                                vt,
+                                switch: false,
+                            })
+                            .await?;
                         inner.handover = Some(Handover {
                             child: SessionChildSet {
                                 child,
@@ -386,18 +397,52 @@ impl Context {
     /// compositor takes control), switches to it, and only then asks the greeter
     /// to exit. The greeter's compositor is paused by the switch with its last
     /// frame still up, so the console never shows in between.
+    ///
+    /// A handover that cannot switch to the session leaves a session nobody
+    /// sees and a greeter without its UI. It is undone: the session is ended
+    /// and a new greeter comes up.
     pub async fn complete_handover(&self) -> Result<(), Error> {
         let (path, vt) = match &self.inner.read().await.handover {
             Some(h) => (h.path.clone(), h.vt),
             None => return Ok(()),
         };
-        let term = Terminal::open(&path)?;
+        match self.switch_to_handover(&path, vt).await {
+            Ok(true) => {}
+            // The session died before it was ready; `check_children` handles it.
+            Ok(false) => return Ok(()),
+            Err(err) => {
+                let mut inner = self.inner.write().await;
+                if let Some(handover) = inner.handover.take() {
+                    handover.child.child.term();
+                    self.replace_greeter(&mut inner).await?;
+                }
+                return Err(err);
+            }
+        }
+
+        let mut inner = self.inner.write().await;
+        let Some(handover) = inner.handover.take() else {
+            return Ok(());
+        };
+        if let Some(greeter) = inner.current.take() {
+            greeter.child.term();
+            inner.retiring = Some(greeter);
+            // Shot down by `alarm` if it does not go on its own.
+            alarm::set(5);
+        }
+        inner.current = Some(handover.child);
+        Ok(())
+    }
+
+    /// WMDE: wait for the handed-over session to take its VT, then switch to
+    /// it. `false` when the session died on the way.
+    async fn switch_to_handover(&self, path: &str, vt: usize) -> Result<bool, Error> {
+        let term = Terminal::open(path)?;
 
         let started = Instant::now();
         loop {
             if self.inner.read().await.handover.is_none() {
-                // The session died before it was ready; `check_children` handles it.
-                return Ok(());
+                return Ok(false);
             }
             if term.kd_is_graphics()? {
                 break;
@@ -417,18 +462,28 @@ impl Context {
             }
             sleep(HANDOVER_POLL).await;
         }
+        Ok(true)
+    }
 
-        let mut inner = self.inner.write().await;
-        let Some(handover) = inner.handover.take() else {
-            return Ok(());
-        };
-        if let Some(greeter) = inner.current.take() {
-            greeter.child.term();
-            inner.retiring = Some(greeter);
-            // Shot down by `alarm` if it does not go on its own.
-            alarm::set(5);
+    /// WMDE: a handover fell through after the greeter had let go of its UI.
+    /// The greeter is ended and a new one starts once it is gone
+    /// (`check_children`); `alarm` shoots it down if it lingers. A greeter that
+    /// is already gone is replaced at once. Works under the held inner lock.
+    async fn replace_greeter(&self, inner: &mut ContextInner) -> Result<(), Error> {
+        match &inner.current {
+            Some(greeter) => {
+                greeter.child.term();
+                inner.restart_greeter = true;
+                alarm::set(5);
+            }
+            None => {
+                inner.current = Some(SessionChildSet {
+                    child: self.start_greeter().await?,
+                    time: Instant::now(),
+                    is_greeter: true,
+                });
+            }
         }
-        inner.current = Some(handover.child);
         Ok(())
     }
 
@@ -440,6 +495,12 @@ impl Context {
         // WMDE: a greeter that outlived its handover.
         if let Some(greeter) = &inner.retiring {
             greeter.child.kill();
+        }
+        // WMDE: a greeter being replaced after a failed handover.
+        if inner.restart_greeter {
+            if let Some(greeter) = &inner.current {
+                greeter.child.kill();
+            }
         }
 
         if let Some(mut p) = inner.scheduled.take() {
@@ -503,10 +564,7 @@ impl Context {
                     {
                         eprintln!("session exited before taking its VT over");
                         inner.handover = None;
-                        if let Some(greeter) = &inner.current {
-                            greeter.child.term();
-                            inner.restart_greeter = true;
-                        }
+                        self.replace_greeter(&mut inner).await?;
                         continue;
                     }
 
@@ -536,6 +594,14 @@ impl Context {
                             });
                         }
                         None => {
+                            // WMDE: the greeter went before the switch to the
+                            // handed-over session; `complete_handover` still makes
+                            // that session current, or replaces the greeter if it
+                            // cannot.
+                            if was_greeter && inner.handover.is_some() {
+                                eprintln!("greeter exited during a handover");
+                                continue;
+                            }
                             if was_greeter && !std::mem::take(&mut inner.restart_greeter) {
                                 return Err("greeter exited without creating a session".into());
                             }

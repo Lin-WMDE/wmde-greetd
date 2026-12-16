@@ -68,7 +68,12 @@ pub enum ParentToSessionChild<'a> {
         env: Vec<String>,
         cmd: Vec<String>,
     },
-    Start,
+    /// WMDE: `tty` replaces the terminal given at `InitiateLogin`. A session on a
+    /// VT of its own gets that VT picked right before it starts, so nothing else
+    /// takes the VT between login and start.
+    Start {
+        tty: Option<TerminalMode>,
+    },
     Cancel,
 }
 
@@ -163,8 +168,8 @@ fn worker(sock: &UnixDatagram) -> Result<(), Error> {
     SessionChildToParent::Success.send(sock)?;
 
     // Await start request from our parent.
-    match ParentToSessionChild::recv(sock, &mut data)? {
-        ParentToSessionChild::Start => (),
+    let tty = match ParentToSessionChild::recv(sock, &mut data)? {
+        ParentToSessionChild::Start { tty: start_tty } => start_tty.unwrap_or(tty),
         ParentToSessionChild::Cancel => return Err("cancelled".into()),
         msg => return Err(format!("expected Start or Cancel, got: {msg:?}").into()),
     };
